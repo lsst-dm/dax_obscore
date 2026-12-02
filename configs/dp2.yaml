@@ -7,18 +7,18 @@ use_butler_uri: false
 fallback_instrument: LSSTCam
 obs_publisher_did_fmt: "ivo://org.rubinobs/usdac/lsst-dp2?repo=dp2&id={id}"
 dataset_types:
-  raw:
-    dataproduct_type: image
-    dataproduct_subtype: lsst.raw
-    calib_level: 1
-    obs_id_fmt: "{records[exposure].obs_id}"
-    o_ucd: phot.count
-    access_format: "application/x-votable+xml;content=datalink"
-    datalink_url_fmt: "https://data.lsst.cloud/api/datalink/links?ID=ivo%3A%2F%2Forg.rubinobs%2Flsst-dp2%3Frepo%3Ddp2%26id%3D{id}"
-    s_xel: [4608, 4096]
-    extra_columns:
-      obs_title:
-        template: "{dataset_type} - {band} - {records[exposure].obs_id}-{records[detector].full_name} {records[exposure].timespan.begin.utc.isot}Z"
+  # raw:
+  #   dataproduct_type: image
+  #   dataproduct_subtype: lsst.raw
+  #   calib_level: 1
+  #   obs_id_fmt: "{records[exposure].obs_id}"
+  #   o_ucd: phot.count
+  #   access_format: "application/x-votable+xml;content=datalink"
+  #   datalink_url_fmt: "https://data.lsst.cloud/api/datalink/links?ID=ivo%3A%2F%2Forg.rubinobs%2Flsst-dp2%3Frepo%3Ddp2%26id%3D{id}"
+  #   s_xel: [4608, 4096]
+  #   extra_columns:
+  #     obs_title:
+  #       template: "{dataset_type} - {band} - {records[exposure].obs_id}-{records[detector].full_name} {records[exposure].timespan.begin.utc.isot}Z"
   visit_image:
     dataproduct_type: image
     dataproduct_subtype: lsst.visit_image
