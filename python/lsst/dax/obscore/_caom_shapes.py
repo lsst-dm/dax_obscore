@@ -139,12 +139,10 @@ def region_to_caom_shape(region: Region | None) -> Any | None:
     if isinstance(region, Box):
         # Box.getCenter() already returns a LonLat, unlike Circle.
         center = region.getCenter()
-        lon = region.getLon()
-        lat = region.getLat()
         return caom2.shape.Box(
             center=caom2.shape.Point(center.getLon().asDegrees(), center.getLat().asDegrees()),
-            width=(lon.getB() - lon.getA()).asDegrees(),
-            height=(lat.getB() - lat.getA()).asDegrees(),
+            width=region.getWidth().asDegrees(),
+            height=region.getHeight().asDegrees(),
         )
 
     _LOG.warning("Cannot convert region of type %s to a CAOM shape; omitting position.", type(region))

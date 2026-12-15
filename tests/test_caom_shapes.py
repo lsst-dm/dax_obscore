@@ -107,6 +107,16 @@ class RegionConversionTestCase(unittest.TestCase):
         self.assertAlmostEqual(shape.width, 2.0, places=6)
         self.assertAlmostEqual(shape.height, 3.0, places=6)
 
+    def test_box_wrapping_longitude(self):
+        """A Box spanning longitude 0 has a positive width."""
+        region = lsst.sphgeom.Box.fromDegrees(359.0, 0.0, 1.0, 1.0)
+
+        shape = _caom_shapes.region_to_caom_shape(region)
+
+        self.assertAlmostEqual(shape.center.cval1, 0.0, places=6)
+        self.assertAlmostEqual(shape.width, 2.0, places=6)
+        self.assertAlmostEqual(shape.height, 1.0, places=6)
+
     def test_unsupported_region_warns(self):
         """An unsupported region logs a warning and yields None."""
         a = lsst.sphgeom.Circle(
