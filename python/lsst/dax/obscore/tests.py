@@ -23,9 +23,13 @@ from __future__ import annotations
 
 __all__ = ["DaxObsCoreTestMixin"]
 
-from lsst.daf.butler import Butler, Config
+import os
+from collections.abc import Iterable
+
+from lsst.daf.butler import Butler, Config, DatasetRef, FileDataset
 from lsst.daf.butler.registry.obscore import DatasetTypeConfig
 from lsst.dax.obscore import ExporterConfig
+from lsst.dax.obscore.caom_config import CaomConfig
 
 
 class DaxObsCoreTestMixin:
@@ -34,15 +38,65 @@ class DaxObsCoreTestMixin:
     root: str
     """Location of Butler root. Created in setUp."""
 
-    def make_butler(self) -> Butler:
-        """Return new Butler instance on each call."""
+    def make_butler(self, without_datastore: bool = True) -> Butler:
+        """Return new Butler instance on each call.
+
+        Parameters
+        ----------
+        without_datastore : `bool`, optional
+            If `True` the butler has a registry but no datastore. If `False`
+            it has a file datastore rooted at ``root``.
+
+        Returns
+        -------
+        butler : `~lsst.daf.butler.Butler`
+            Writeable butler for a new repository.
+        """
         config = Config()
         config["root"] = self.root
         config["registry", "db"] = f"sqlite:///{self.root}/gen3.sqlite3"
         butler = Butler.from_config(
-            Butler.makeRepo(self.root, config=config), writeable=True, without_datastore=True
+            Butler.makeRepo(self.root, config=config), writeable=True, without_datastore=without_datastore
         )
         return butler
+
+    def store_datasets(
+        self,
+        butler: Butler,
+        refs: Iterable[DatasetRef],
+        source_dir: str,
+        transfer: str = "copy",
+        record_size: bool = True,
+    ) -> None:
+        """Ingest a small file into the datastore for each dataset.
+
+        Parameters
+        ----------
+        butler : `~lsst.daf.butler.Butler`
+            Butler with a datastore. The datasets must already exist in its
+            registry.
+        refs : `~collections.abc.Iterable` [ `~lsst.daf.butler.DatasetRef` ]
+            Datasets to store. Each gets a file named after its dataset ID.
+        source_dir : `str`
+            Directory in which to create the files before they are ingested.
+            It must be outside the butler root.
+        transfer : `str`, optional
+            Ingest transfer mode. ``copy`` places the file inside the
+            datastore, which then records a path relative to its root.
+            ``direct`` leaves the file in ``source_dir``, and the datastore
+            records its absolute URI.
+        record_size : `bool`, optional
+            If `False` the datastore does not record the size of the files.
+        """
+        datasets = []
+        for ref in refs:
+            path = os.path.join(source_dir, f"{ref.id}.yaml")
+            with open(path, "w") as handle:
+                handle.write("a: 1\n")
+            datasets.append(
+                FileDataset(path=path, refs=[ref], formatter="lsst.daf.butler.formatters.yaml.YamlFormatter")
+            )
+        butler.ingest(*datasets, transfer=transfer, record_validation_info=record_size)
 
     def make_export_config(self) -> ExporterConfig:
         """Prepare configuration for exporter."""
@@ -91,5 +145,43 @@ class DaxObsCoreTestMixin:
                 "article": "10.rubin/article",
                 "publication_date": "2025-06-30",
             },
+        )
+        return config
+
+    def make_caom_config(self) -> ExporterConfig:
+        """Return an exporter configuration with a CAOM block.
+
+        Returns
+        -------
+        config : `ExporterConfig`
+            Configuration covering the mock dataset types, extended with
+            CAOM settings.
+        """
+        config = self.make_export_config()
+        config.caom = CaomConfig.model_validate(
+            {
+                "telescope_name": "Subaru Telescope",
+                "proposal_id": "TEST-PROPOSAL",
+                "em_band": "OPTICAL",
+                "provenance": {"name": "LSST Science Pipelines", "version": "v29.0"},
+                "read_groups": ["ivo://example.org/gms?TEST"],
+                "content_type": "application/fits",
+                "artifact_uri_fmt": "cadc:TEST/{datastore_path}",
+                "dataset_types": {
+                    "_mock_calexp": {
+                        "observation_id_fmt": "{records[visit].name}",
+                        "product_id_fmt": "calexp-{detector}",
+                        "s_pixel_scale": 0.17,
+                        "auxiliary_datasets": {"_mock_calexp_background": "auxiliary"},
+                    },
+                    "_mock_deepCoadd": {
+                        "observation_id_fmt": "coadd-{tract}",
+                        "product_id_fmt": "deepCoadd-{patch}-{band}",
+                        "derived": True,
+                        "algorithm": "mock.coadd",
+                        "s_pixel_scale": 0.17,
+                    },
+                },
+            }
         )
         return config
