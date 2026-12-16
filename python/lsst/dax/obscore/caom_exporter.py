@@ -518,12 +518,12 @@ class CaomExporter:
         intent = caom2.ObservationIntentType(intent_name.lower())
 
         target = None
-        if record.get("target_name"):
-            target = caom2.Target(name=record["target_name"])
+        if target_name := record.get("target_name"):
+            target = caom2.Target(name=target_name)
 
         instrument = None
-        if record.get("instrument_name"):
-            instrument = caom2.Instrument(record["instrument_name"])
+        if instrument_name := record.get("instrument_name"):
+            instrument = caom2.Instrument(instrument_name)
 
         proposal = None
         if config.proposal_id is not None:
@@ -631,8 +631,8 @@ class CaomExporter:
             )
 
         observable = None
-        if record.get("o_ucd"):
-            observable = caom2.Observable(record["o_ucd"])
+        if o_ucd := record.get("o_ucd"):
+            observable = caom2.Observable(o_ucd)
 
         read_groups = caom2.caom_util.URISet()
         for uri in config.read_groups:
@@ -649,8 +649,8 @@ class CaomExporter:
 
         bounds = region_to_caom_shape(region)
         dimension = None
-        if record.get("s_xel1") is not None and record.get("s_xel2") is not None:
-            dimension = caom2.Dimension2D(record["s_xel1"], record["s_xel2"])
+        if (s_xel1 := record.get("s_xel1")) is not None and (s_xel2 := record.get("s_xel2")) is not None:
+            dimension = caom2.Dimension2D(s_xel1, s_xel2)
         sample_size = arcsec_to_degrees(config.pixel_scale_for(ref.datasetType.name))
         if bounds is not None or dimension is not None or sample_size is not None:
             plane.position = caom2.Position(
