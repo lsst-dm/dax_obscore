@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-__all__ = ["CaomConfig", "CaomDatasetTypeConfig", "CaomProvenanceConfig"]
+__all__ = ["CaomConfig", "CaomDatasetTypeConfig", "CaomPathRewrite", "CaomProvenanceConfig"]
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -41,6 +41,19 @@ class CaomProvenanceConfig(BaseModel):
 
     project: str | None = None
     """Project the process belongs to, for example ``DRP``."""
+
+
+class CaomPathRewrite(BaseModel):
+    """Rule mapping a file stored outside the datastore root to a path
+    relative to it.
+    """
+
+    prefix: str
+    """Leading part of the absolute URI the datastore records for the
+    file, for example ``s3://bucket/raw/``."""
+
+    replacement: str
+    """Text substituted for ``prefix`` to give the relative path."""
 
 
 class CaomDatasetTypeConfig(BaseModel):
@@ -157,8 +170,27 @@ class CaomConfig(BaseModel):
     """Default MIME type of the exported files."""
 
     artifact_uri_fmt: str | None = None
-    """Template for ``Artifact.uri``. ``{butler_uri}`` is available when a
-    datastore is present. If unset, the resolved Butler URI is used."""
+    """Template for ``Artifact.uri``, expanded once for each file the
+    datastore holds for a dataset.
+
+    Two keywords describe that file in addition to the usual template
+    namespace. ``{datastore_path}`` is the path the datastore records for
+    it, relative to the datastore root, and ``{butler_uri}`` is its
+    absolute Butler URI. If unset, the absolute Butler URI is used.
+
+    ``{datastore_path}`` needs a butler that reads its datastore directly,
+    so it cannot be used with a remote butler.
+    """
+
+    artifact_path_rewrites: list[CaomPathRewrite] = Field(default_factory=list)
+    """Rules giving ``{datastore_path}`` for files stored outside the
+    datastore root.
+
+    The datastore records an absolute URI for such a file, typically a raw
+    ingested in place. The first rule whose ``prefix`` starts that URI
+    replaces the prefix with its ``replacement``. Files inside the
+    datastore root are never rewritten.
+    """
 
     dataset_types: dict[str, CaomDatasetTypeConfig]
     """Per-dataset-type configuration. Only these dataset types are

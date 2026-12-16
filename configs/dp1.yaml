@@ -119,7 +119,7 @@ caom:
   intent: science
   observation_type: science
   content_type: application/fits
-  artifact_uri_fmt: "cadc:LSST/{dataset_type}/{id}"
+  artifact_uri_fmt: "lsst:dp1/{datastore_path}"
   dataset_types:
     raw:
       observation_id_fmt: "{records[exposure].obs_id}"

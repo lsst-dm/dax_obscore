@@ -122,6 +122,9 @@ Python API reference
 .. autoclass:: lsst.dax.obscore.caom_config.CaomDatasetTypeConfig
    :members:
 
+.. autoclass:: lsst.dax.obscore.caom_config.CaomPathRewrite
+   :members:
+
 .. autoclass:: lsst.dax.obscore.caom_config.CaomProvenanceConfig
    :members:
 

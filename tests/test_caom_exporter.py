@@ -21,11 +21,18 @@
 
 import os
 import unittest
+from unittest import mock
 
 import astropy.units as u
 
+from lsst.daf.butler.datastore.record_data import DatastoreRecordData
+from lsst.daf.butler.datastore.stored_file_info import StoredFileInfo
 from lsst.daf.butler.tests.utils import makeTestTempDir, removeTestTempDir
+from lsst.dax.obscore.caom_config import CaomConfig
+from lsst.dax.obscore.caom_exporter import CaomExporter
+from lsst.dax.obscore.config import WhereBind
 from lsst.dax.obscore.tests import DaxObsCoreTestMixin
+from lsst.resources import ResourcePath
 
 try:
     import caom2
@@ -35,22 +42,96 @@ except ImportError:
 TESTDIR = os.path.abspath(os.path.dirname(__file__))
 
 
+class _NotADatastore:
+    """File transfer source that is not the butler's own datastore, as a
+    remote butler has.
+
+    Parameters
+    ----------
+    datastore : `lsst.daf.butler.Datastore`
+        Datastore that answers the requests.
+    """
+
+    name = "not-a-datastore"
+
+    def __init__(self, datastore):
+        self._datastore = datastore
+
+    def get_file_info_for_transfer(self, dataset_ids):
+        return self._datastore.get_file_info_for_transfer(dataset_ids)
+
+
 @unittest.skipUnless(caom2 is not None, "caom2 is not installed")
 class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
     """Tests of CaomExporter."""
 
     def setUp(self):
         self.root = makeTestTempDir(TESTDIR)
+        # Somewhere outside the butler root to create files for ingest.
+        self.external = makeTestTempDir(TESTDIR)
 
     def tearDown(self):
+        removeTestTempDir(self.external)
         removeTestTempDir(self.root)
 
-    def make_populated_butler(self):
-        """Return a butler with the test data imported."""
-        butler = self.make_butler()
+    def make_populated_butler(self, without_datastore=True):
+        """Return a butler with the test data imported into its registry."""
+        butler = self.make_butler(without_datastore=without_datastore)
         self.enterContext(butler)
         butler.import_(filename=os.path.join(TESTDIR, "data", "hsc_gen3.yaml"), without_datastore=True)
         return butler
+
+    def get_refs(self, butler, dataset_type):
+        """Return every dataset of one type, in a repeatable order."""
+        return sorted(butler.query_datasets(dataset_type, collections="HSC/runs/ci_hsc", limit=None))
+
+    def make_stored_butler(self, *dataset_types):
+        """Return a butler holding a datastore file for every dataset of the
+        given types.
+        """
+        butler = self.make_populated_butler(without_datastore=False)
+        for dataset_type in dataset_types:
+            self.store_datasets(butler, self.get_refs(butler, dataset_type), self.external)
+        return butler
+
+    def with_rewrites(self, config, *rules):
+        """Add ``(prefix, replacement)`` path rewrite rules to a config."""
+        config.caom = CaomConfig.model_validate(
+            config.caom.model_dump()
+            | {"artifact_path_rewrites": [{"prefix": p, "replacement": r} for p, r in rules]}
+        )
+        return config
+
+    def store_component_files(self, butler, ref):
+        """Record an image and a mask file for one dataset.
+
+        The records are registered with the datastore directly, because it
+        only writes a dataset as several files for a composite storage
+        class.
+        """
+        datastore = butler._datastore
+        (table_name,) = datastore.get_opaque_table_definitions()
+        infos = [
+            StoredFileInfo(
+                formatter="lsst.daf.butler.formatters.yaml.YamlFormatter",
+                path=f"components/{ref.id}_{component}.yaml",
+                storageClass=ref.datasetType.storageClass,
+                component=component,
+                checksum=None,
+                file_size=5,
+            )
+            for component in ("image", "mask")
+        ]
+        datastore.import_records({datastore.name: DatastoreRecordData(records={ref.id: {table_name: infos}})})
+
+    def artifact_uris(self, observations):
+        """Return the URI of every artifact in the observations."""
+        return [
+            artifact.uri
+            for observation in observations
+            for plane in observation.planes.values()
+            for artifact in plane.artifacts.values()
+        ]
 
     def make_single_type_config(self, dataset_type):
         """Return a CAOM config restricted to one dataset type."""
@@ -61,9 +142,7 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_calexp_observations(self):
         """Visit-based records group into one Observation per visit."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
-        butler = self.make_populated_butler()
+        butler = self.make_stored_butler("_mock_calexp", "_mock_calexp_background")
         config = self.make_single_type_config("_mock_calexp")
 
         observations = list(CaomExporter(butler, config).iter_observations())
@@ -98,12 +177,10 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
                 for artifact in plane.artifacts.values():
                     self.assertEqual(artifact.content_type, "application/fits")
                     self.assertEqual(artifact.release_type, caom2.ReleaseType.DATA)
-                self.assertTrue(primary[0].uri.startswith("cadc:TEST/_mock_calexp/"))
+                self.assertTrue(primary[0].uri.startswith("cadc:TEST/HSC/runs/ci_hsc/_mock_calexp/"))
 
     def test_coadd_is_derived(self):
         """Coadd records produce DerivedObservations keyed on tract."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_single_type_config("_mock_deepCoadd")
 
@@ -120,8 +197,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_pixel_scale_becomes_sample_size(self):
         """The configured pixel scale reaches Position.sampleSize in deg."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_single_type_config("_mock_calexp")
 
@@ -132,8 +207,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_illegal_observation_id_sanitized(self):
         """An identifier illegal in a URI is sanitized, with a warning."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_single_type_config("_mock_deepCoadd")
         # The test skymap is named "discrete/ci_hsc", so this template
@@ -155,8 +228,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_sanitized_identifier_collision_detected(self):
         """Two identifiers collapsing onto one abort rather than merge."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_caom_config()
         # These differ only in a character that sanitization removes, so
@@ -172,8 +243,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_product_id_collision_is_scoped_to_observation(self):
         """The same product ID in different observations is not a collision."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_single_type_config("_mock_calexp")
         # Every visit has a detector 23 plane, so this product ID recurs
@@ -186,8 +255,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_merges_across_dataset_types(self):
         """Two dataset types sharing an observation ID share an Observation."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_caom_config()
         # Give the coadd the same observation ID template as the calexp so
@@ -207,8 +274,6 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_duplicate_product_id_is_an_error(self):
         """Colliding product IDs from different dataset types abort."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
         butler = self.make_populated_butler()
         config = self.make_caom_config()
         config.caom.dataset_types["_mock_deepCoadd"].observation_id_fmt = "shared-observation"
@@ -220,39 +285,236 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
             list(CaomExporter(butler, config).iter_observations())
         self.assertIn("collide", str(cm.exception))
 
-    def test_uri_template_without_datastore(self):
-        """A datastore-less butler still exports, using the URI template."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
-        butler = self.make_populated_butler()
+    def test_artifact_uri_uses_datastore_path(self):
+        """{datastore_path} is the file's path relative to the datastore."""
+        butler = self.make_stored_butler("_mock_calexp")
         config = self.make_single_type_config("_mock_calexp")
-
-        exporter = CaomExporter(butler, config)
-        with self.assertLogs("lsst.dax.obscore.obscore_exporter", level="WARNING"):
-            observations = list(exporter.iter_observations())
-
-        plane = next(iter(observations[0].planes.values()))
-        artifact = next(iter(plane.artifacts.values()))
-        self.assertTrue(artifact.uri.startswith("cadc:TEST/_mock_calexp/"))
-
-    def test_butler_uri_keyword_is_available(self):
-        """{butler_uri} expands to empty string when there is no datastore."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
-        butler = self.make_populated_butler()
-        config = self.make_single_type_config("_mock_calexp")
-        config.caom.artifact_uri_fmt = "cadc:TEST/{butler_uri}{id}"
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
 
         observations = list(CaomExporter(butler, config).iter_observations())
-        plane = next(iter(observations[0].planes.values()))
-        artifact = next(iter(plane.artifacts.values()))
-        self.assertTrue(artifact.uri.startswith("cadc:TEST/"))
+
+        root = ResourcePath(self.root, forceDirectory=True)
+        expected = {
+            f"cadc:TEST/{butler.getURI(ref).relative_to(root)}"
+            for ref in self.get_refs(butler, "_mock_calexp")
+        }
+        self.assertEqual(set(self.artifact_uris(observations)), expected)
+        for observation in observations:
+            for plane in observation.planes.values():
+                self.assertEqual(len(plane.artifacts), 1)
+
+    def test_dataset_without_file_has_no_artifact(self):
+        """A dataset the datastore holds no file for gets no artifact."""
+        butler = self.make_populated_butler(without_datastore=False)
+        refs = self.get_refs(butler, "_mock_calexp")
+        self.store_datasets(butler, refs[:1], self.external)
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING") as logs:
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(sum(len(observation.planes) for observation in observations), len(refs))
+        self.assertEqual(len(self.artifact_uris(observations)), 1)
+        # The planes left without an artifact are counted in one warning.
+        self.assertTrue(any(f"{len(refs) - 1} of {len(refs)}" in line for line in logs.output), logs.output)
+
+    def test_no_datastore_exports_no_artifacts(self):
+        """A butler without a datastore still exports, without artifacts."""
+        butler = self.make_populated_butler()
+        config = self.make_single_type_config("_mock_calexp")
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertGreater(len(observations), 0)
+        self.assertEqual(self.artifact_uris(observations), [])
+
+    def test_zip_member_keeps_fragment(self):
+        """A file inside a zip is identified by the zip path and a fragment."""
+        butler = self.make_stored_butler("_mock_calexp")
+        refs = self.get_refs(butler, "_mock_calexp")
+        zip_uri = butler.retrieve_artifacts_zip(refs, destination=self.external)
+        butler.pruneDatasets(refs, unstore=True, disassociate=False, purge=False)
+        butler.ingest_zip(zip_uri, transfer="copy")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        observations = list(CaomExporter(butler, config).iter_observations())
+
+        uris = self.artifact_uris(observations)
+        self.assertEqual(len(uris), len(refs))
+        zip_paths = {uri.partition("#")[0] for uri in uris}
+        self.assertEqual(len(zip_paths), 1)
+        self.assertRegex(zip_paths.pop(), r"^cadc:TEST/zips/.+\.zip$")
+        self.assertEqual(
+            {uri.partition("#")[2] for uri in uris}, {butler.getURI(ref).fragment for ref in refs}
+        )
+        # The fragment must survive schema validation when written.
+        count = CaomExporter(butler, config).to_directory(os.path.join(self.root, "caom"))
+        self.assertEqual(count, len(observations))
+
+    def test_external_file_without_rule_aborts(self):
+        """A file outside the datastore needs a rewrite rule to be exported."""
+        butler = self.make_populated_butler(without_datastore=False)
+        refs = self.get_refs(butler, "_mock_calexp")
+        self.store_datasets(butler, refs[:1], self.external, transfer="direct")
+        config = self.make_single_type_config("_mock_calexp")
+
+        with self.assertRaises(ValueError) as cm:
+            list(CaomExporter(butler, config).iter_observations())
+        message = str(cm.exception)
+        self.assertIn("artifact_path_rewrites", message)
+        self.assertIn(f"{refs[0].id}.yaml", message)
+
+    def test_external_file_rewritten_by_first_matching_rule(self):
+        """The first rule whose prefix matches an external file is applied."""
+        butler = self.make_populated_butler(without_datastore=False)
+        refs = self.get_refs(butler, "_mock_calexp")
+        self.store_datasets(butler, refs[:1], self.external, transfer="direct")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        external = ResourcePath(self.external, forceDirectory=True).geturl()
+        # Both prefixes match, so the order decides the result.
+        config = self.with_rewrites(config, (external, "raw/"), ("file://", "wrong/"))
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(self.artifact_uris(observations), [f"cadc:TEST/raw/{refs[0].id}.yaml"])
+
+    def test_rewrite_rules_ignore_files_inside_datastore(self):
+        """Rewrite rules never alter a path relative to the datastore root."""
+        butler = self.make_stored_butler("_mock_calexp")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        config = self.with_rewrites(config, ("HSC/", "rewritten/"))
+
+        observations = list(CaomExporter(butler, config).iter_observations())
+
+        uris = self.artifact_uris(observations)
+        self.assertGreater(len(uris), 0)
+        for uri in uris:
+            self.assertTrue(uri.startswith("cadc:TEST/HSC/runs/ci_hsc/"), uri)
+
+    def test_unset_template_uses_butler_uri(self):
+        """Without a template the artifact URI is the absolute Butler URI."""
+        butler = self.make_populated_butler(without_datastore=False)
+        refs = self.get_refs(butler, "_mock_calexp")
+        self.store_datasets(butler, refs[:1], self.external)
+        self.store_datasets(butler, refs[1:2], self.external, transfer="direct")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        config.caom.artifact_uri_fmt = None
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(set(self.artifact_uris(observations)), {str(butler.getURI(ref)) for ref in refs[:2]})
+
+    def test_butler_uri_keyword(self):
+        """{butler_uri} expands to the absolute Butler URI of the file."""
+        butler = self.make_populated_butler(without_datastore=False)
+        refs = self.get_refs(butler, "_mock_calexp")
+        # A file outside the datastore root needs no rewrite rule, because
+        # this template does not ask for its datastore path.
+        self.store_datasets(butler, refs[:1], self.external, transfer="direct")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        config.caom.artifact_uri_fmt = "{butler_uri}?id={id}"
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(self.artifact_uris(observations), [f"{butler.getURI(refs[0])}?id={refs[0].id}"])
+
+    def test_multiple_files_give_one_artifact_each(self):
+        """A dataset stored as several files gets an artifact per file."""
+        butler = self.make_populated_butler(without_datastore=False)
+        ref = self.get_refs(butler, "_mock_calexp")[0]
+        self.store_component_files(butler, ref)
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(
+            set(self.artifact_uris(observations)),
+            {f"cadc:TEST/components/{ref.id}_image.yaml", f"cadc:TEST/components/{ref.id}_mask.yaml"},
+        )
+        planes = [plane for observation in observations for plane in observation.planes.values()]
+        self.assertEqual(max(len(plane.artifacts) for plane in planes), 2)
+
+    def test_files_sharing_a_uri_abort(self):
+        """Several files of one dataset must not collapse onto one URI."""
+        butler = self.make_populated_butler(without_datastore=False)
+        ref = self.get_refs(butler, "_mock_calexp")[0]
+        self.store_component_files(butler, ref)
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        # Nothing in this template distinguishes one file from another.
+        config.caom.artifact_uri_fmt = "cadc:TEST/{dataset_type}/{id}"
+
+        with self.assertRaises(ValueError) as cm:
+            list(CaomExporter(butler, config).iter_observations())
+        self.assertIn(str(ref.id), str(cm.exception))
+        self.assertIn("datastore_path", str(cm.exception))
+
+    def test_datastore_path_needs_the_datastore_itself(self):
+        """{datastore_path} is refused when paths do not come directly from
+        the datastore.
+        """
+        butler = self.make_stored_butler("_mock_calexp")
+        config = self.make_single_type_config("_mock_calexp")
+        source = _NotADatastore(butler._datastore)
+
+        with mock.patch.object(
+            type(butler), "_file_transfer_source", new_callable=mock.PropertyMock, return_value=source
+        ):
+            with self.assertRaises(ValueError) as cm:
+                CaomExporter(butler, config)
+        self.assertIn("datastore_path", str(cm.exception))
+
+    def test_butler_uri_does_not_need_the_datastore_itself(self):
+        """A template without {datastore_path} works with any source of
+        file locations.
+        """
+        butler = self.make_stored_butler("_mock_calexp")
+        refs = self.get_refs(butler, "_mock_calexp")
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+        config.caom.artifact_uri_fmt = "{butler_uri}"
+        source = _NotADatastore(butler._datastore)
+
+        with mock.patch.object(
+            type(butler), "_file_transfer_source", new_callable=mock.PropertyMock, return_value=source
+        ):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(set(self.artifact_uris(observations)), {str(butler.getURI(ref)) for ref in refs})
+
+    def test_only_exported_auxiliary_datasets_are_looked_up(self):
+        """Auxiliary datasets of planes that are not exported are ignored."""
+        butler = self.make_stored_butler("_mock_calexp")
+        refs = self.get_refs(butler, "_mock_calexp_background")
+        visit = refs[0].dataId["visit"]
+        # Only the visit being exported has files for its auxiliary datasets.
+        self.store_datasets(butler, [ref for ref in refs if ref.dataId["visit"] == visit], self.external)
+        config = self.make_single_type_config("_mock_calexp")
+        config.where = WhereBind(where=f"instrument = 'HSC' AND visit = {visit}")
+
+        # Every exported dataset has a file, so nothing is reported missing.
+        with self.assertNoLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(len(observations), 1)
+        for plane in observations[0].planes.values():
+            self.assertEqual(len(plane.artifacts), 2)
 
     def test_to_directory_writes_valid_xml(self):
         """Documents are written per Observation and validate against XSD."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
-        butler = self.make_populated_butler()
+        butler = self.make_stored_butler("_mock_calexp", "_mock_calexp_background", "_mock_deepCoadd")
         config = self.make_caom_config()
         destination = os.path.join(self.root, "caom")
 
@@ -269,9 +531,7 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
 
     def test_auxiliary_artifacts(self):
         """Auxiliary dataset types add artifacts to the matching plane."""
-        from lsst.dax.obscore.caom_exporter import CaomExporter
-
-        butler = self.make_populated_butler()
+        butler = self.make_stored_butler("_mock_calexp", "_mock_calexp_background")
         config = self.make_single_type_config("_mock_calexp")
 
         observations = list(CaomExporter(butler, config).iter_observations())

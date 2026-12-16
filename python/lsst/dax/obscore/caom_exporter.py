@@ -23,16 +23,19 @@ from __future__ import annotations
 
 __all__ = ["CaomExporter"]
 
+import dataclasses
 import datetime
 import os
 import re
-from collections.abc import Iterator
+import string
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import astropy.units as u
 from astropy.coordinates import EarthLocation
 
-from lsst.daf.butler import Butler, DatasetRef
+from lsst.daf.butler import Butler, DatasetId, DatasetRef, Datastore
+from lsst.resources import ResourcePath
 from lsst.sphgeom import Region
 from lsst.utils.logging import getLogger
 
@@ -47,6 +50,49 @@ _LOG = getLogger(__name__)
 # caom2.caom_util.validate_path_component rejects a component containing a
 # space, slash, backslash or percent.
 _INVALID_URI_COMPONENT_RE = re.compile(r"[ /\\%]")
+
+
+@dataclasses.dataclass(frozen=True)
+class _StoredFile:
+    """Where the datastore keeps one file of a dataset."""
+
+    path: str
+    """Path the datastore records for the file.
+
+    This is relative to the datastore root, except for a file ingested in
+    place from elsewhere, which is recorded by its absolute URI. A file
+    held inside a zip archive is the path of the archive followed by a
+    ``#zip-path=`` fragment naming the member.
+    """
+
+    uri: str
+    """Absolute Butler URI of the file."""
+
+    @property
+    def is_external(self) -> bool:
+        """Whether the file is stored outside the datastore root (`bool`)."""
+        return ResourcePath(self.path, forceAbsolute=False, forceDirectory=False).isabs()
+
+
+def _template_fields(template: str) -> set[str]:
+    """Return the names of the keywords a format template refers to.
+
+    Parameters
+    ----------
+    template : `str`
+        A `str.format` template.
+
+    Returns
+    -------
+    fields : `set` [ `str` ]
+        Keyword names, without any attribute or index lookup applied to
+        them.
+    """
+    return {
+        re.split(r"[.\[]", field, maxsplit=1)[0]
+        for _, field, _, _ in string.Formatter().parse(template)
+        if field
+    }
 
 
 def _sanitize_uri_component(value: str) -> str:
@@ -129,7 +175,9 @@ class CaomExporter:
     Raises
     ------
     ValueError
-        Raised if the configuration has no ``caom`` block.
+        Raised if the configuration has no ``caom`` block, or if
+        ``artifact_uri_fmt`` uses ``{datastore_path}`` with a butler that
+        does not read its datastore directly.
     ImportError
         Raised if the optional ``caom2`` dependency is not installed.
     """
@@ -151,8 +199,23 @@ class CaomExporter:
         # ID collision between dataset types can be reported.
         self._plane_owners: dict[tuple[str, str], str] = {}
 
-        # Butler URIs for the current export, keyed by dataset ID.
-        self._uris: dict[Any, str] = {}
+        # Files the datastore holds for the datasets of the current export.
+        self._stored_files: dict[DatasetId, list[_StoredFile]] = {}
+
+        # A file outside the datastore root only needs a rewrite rule if
+        # the artifact template asks for its datastore path.
+        uri_fmt = self.caom_config.artifact_uri_fmt
+        self._uri_uses_datastore_path = uri_fmt is not None and "datastore_path" in _template_fields(uri_fmt)
+
+        # A Butler server makes every path it reports relative, so a file
+        # stored outside the datastore root can no longer be told apart
+        # from one inside it.
+        if self._uri_uses_datastore_path and not isinstance(butler._file_transfer_source, Datastore):
+            raise ValueError(
+                "'caom.artifact_uri_fmt' uses {datastore_path}, which needs a butler that reads its "
+                "datastore directly. A remote butler does not report whether a file is stored outside "
+                "the datastore root."
+            )
 
         # Source identifiers behind each sanitized identifier, so that two
         # different identifiers collapsing onto one can be reported.
@@ -178,7 +241,7 @@ class CaomExporter:
         pending: list[tuple[DatasetRef, Region | None, dict[str, Any]]] = list(
             self._obscore._iter_record_refs(state)
         )
-        self._uris = self._obscore._resolve_uris([ref for ref, _, _ in pending])
+        self._stored_files = self._resolve_stored_files(ref for ref, _, _ in pending)
         for ref, region, record in pending:
             self._add_record(observations, plane_data_ids, ref, region, record)
         self._add_auxiliary_artifacts(observations, plane_data_ids)
@@ -213,6 +276,54 @@ class CaomExporter:
         _LOG.info("Wrote %d CAOM observation%s to %s", count, "" if count == 1 else "s", destination)
         return count
 
+    def _resolve_stored_files(self, refs: Iterable[DatasetRef]) -> dict[DatasetId, list[_StoredFile]]:
+        """Ask the datastore where the files of some datasets are stored.
+
+        Parameters
+        ----------
+        refs : `~collections.abc.Iterable` [ `~lsst.daf.butler.DatasetRef` ]
+            Datasets to look up.
+
+        Returns
+        -------
+        stored_files : `dict` [ `~lsst.daf.butler.DatasetId`, \
+                `list` [ `_StoredFile` ] ]
+            The files the datastore holds for each dataset. A dataset with
+            no file is absent, and the mapping is empty if the butler has
+            no datastore.
+
+        Notes
+        -----
+        The locations come from the datastore records in one bulk request.
+        The files themselves are never accessed.
+        """
+        dataset_ids = {ref.id for ref in refs}
+        if not dataset_ids:
+            return {}
+        try:
+            transfer_map = self.butler._file_transfer_source.get_file_info_for_transfer(dataset_ids)
+        except NotImplementedError as exc:
+            _LOG.warning(
+                "This butler cannot report where its files are stored (%s); no artifacts will be exported.",
+                exc,
+            )
+            return {}
+
+        stored_files = {
+            dataset_id: [
+                _StoredFile(path=record.file_info.path, uri=str(record.location.uri)) for record in records
+            ]
+            for dataset_id, records in transfer_map.items()
+            if records
+        }
+        if missing := len(dataset_ids) - len(stored_files):
+            _LOG.warning(
+                "The datastore holds no file for %d of %d datasets; they are exported without artifacts.",
+                missing,
+                len(dataset_ids),
+            )
+        return stored_files
+
     def _format_keywords(self, ref: DatasetRef, record: dict[str, Any]) -> dict[str, Any]:
         """Build the namespace used to expand configuration templates.
 
@@ -233,7 +344,6 @@ class CaomExporter:
         keywords: dict[str, Any] = {"records": ref.dataId.records}
         keywords.update(ref.dataId.mapping)
         keywords.update(id=ref.id, run=ref.run, dataset_type=ref.datasetType.name)
-        keywords.update(butler_uri=self._uris.get(ref.id, ""))
         keywords.update(record)
         return keywords
 
@@ -308,8 +418,7 @@ class CaomExporter:
 
         plane_data_ids[owner_key] = ref.dataId
 
-        artifact = self._make_artifact(dataset_config, keywords, product_type_name="this")
-        if artifact is not None:
+        for artifact in self._make_artifacts(dataset_config, ref, keywords, product_type_name="this"):
             plane.artifacts[artifact.uri] = artifact
 
     def _identifier(
@@ -414,18 +523,20 @@ class CaomExporter:
                     continue
 
                 by_data_id = {ref.dataId: ref for ref in refs}
-                self._uris.update(self._obscore._resolve_uris(list(by_data_id.values())))
+
+                # Only the datasets that belong to an exported plane matter.
+                plane_refs = {
+                    plane_key: ref
+                    for plane_key, data_id in plane_data_ids.items()
+                    if self._plane_owners.get(plane_key) == dataset_type
+                    and (ref := by_data_id.get(data_id)) is not None
+                }
+                self._stored_files.update(self._resolve_stored_files(plane_refs.values()))
 
                 attached = 0
-                for (observation_id, product_id), data_id in plane_data_ids.items():
-                    if self._plane_owners.get((observation_id, product_id)) != dataset_type:
-                        continue
-                    ref = by_data_id.get(data_id)
-                    if ref is None:
-                        continue
+                for (observation_id, product_id), ref in plane_refs.items():
                     keywords = self._format_keywords(ref, {})
-                    artifact = self._make_artifact(config, keywords, product_type_name)
-                    if artifact is not None:
+                    for artifact in self._make_artifacts(config, ref, keywords, product_type_name):
                         observations[observation_id].planes[product_id].artifacts[artifact.uri] = artifact
                         attached += 1
 
@@ -690,17 +801,23 @@ class CaomExporter:
 
         return plane
 
-    def _make_artifact(
-        self, dataset_config: CaomDatasetTypeConfig, keywords: dict[str, Any], product_type_name: str
-    ) -> Any | None:
-        """Create a CAOM Artifact for one dataset.
+    def _make_artifacts(
+        self,
+        dataset_config: CaomDatasetTypeConfig,
+        ref: DatasetRef,
+        keywords: dict[str, Any],
+        product_type_name: str,
+    ) -> list[Any]:
+        """Create a CAOM Artifact for each file stored for one dataset.
 
         Parameters
         ----------
         dataset_config : `CaomDatasetTypeConfig`
             CAOM configuration for the dataset type.
+        ref : `~lsst.daf.butler.DatasetRef`
+            Reference to the dataset.
         keywords : `dict` [ `str`, `~typing.Any` ]
-            Template namespace for this record.
+            Template namespace for this dataset.
         product_type_name : `str`
             CAOM product type name. Must be a member value of
             `caom2.ProductType`, which has no ``science`` term: the primary
@@ -708,21 +825,71 @@ class CaomExporter:
 
         Returns
         -------
-        artifact : `caom2.Artifact` or `None`
-            The artifact, or `None` if no URI could be determined.
+        artifacts : `list` [ `caom2.Artifact` ]
+            One artifact per stored file. Empty if the datastore holds no
+            file for the dataset.
+
+        Raises
+        ------
+        ValueError
+            Raised if two files of the dataset expand to the same URI.
         """
         uri_fmt = self.caom_config.artifact_uri_fmt
-        if uri_fmt is None:
-            _LOG.warning(
-                "No caom.artifact_uri_fmt configured and no Butler URI available for %s; skipping artifact.",
-                keywords["id"],
+        artifacts = []
+        uris: set[str] = set()
+        for stored in self._stored_files.get(ref.id, []):
+            if uri_fmt is None:
+                uri = stored.uri
+            else:
+                file_keywords = dict(keywords, butler_uri=stored.uri)
+                if self._uri_uses_datastore_path:
+                    file_keywords["datastore_path"] = self._datastore_path(stored)
+                uri = uri_fmt.format(**file_keywords)
+            if uri in uris:
+                raise ValueError(
+                    f"Dataset {ref.id} of type {ref.datasetType.name!r} is stored as several files that "
+                    f"all expand to the artifact URI {uri!r}. 'caom.artifact_uri_fmt' must use "
+                    "{datastore_path} or {butler_uri} to tell them apart."
+                )
+            uris.add(uri)
+            artifacts.append(
+                caom2.Artifact(
+                    uri=uri,
+                    product_type=caom2.ProductType(product_type_name),
+                    release_type=caom2.ReleaseType.DATA,
+                    content_type=dataset_config.content_type or self.caom_config.content_type,
+                )
             )
-            return None
-        uri = uri_fmt.format(**keywords)
+        return artifacts
 
-        return caom2.Artifact(
-            uri=uri,
-            product_type=caom2.ProductType(product_type_name),
-            release_type=caom2.ReleaseType.DATA,
-            content_type=dataset_config.content_type or self.caom_config.content_type,
+    def _datastore_path(self, stored: _StoredFile) -> str:
+        """Return the path of a file relative to the datastore root.
+
+        Parameters
+        ----------
+        stored : `_StoredFile`
+            The file, as the datastore records it.
+
+        Returns
+        -------
+        path : `str`
+            The recorded path for a file inside the datastore root. For a
+            file outside it, the recorded URI rewritten by the first
+            matching ``artifact_path_rewrites`` rule.
+
+        Raises
+        ------
+        ValueError
+            Raised if the file is outside the datastore root and no rule
+            matches it.
+        """
+        if not stored.is_external:
+            return stored.path
+        for rule in self.caom_config.artifact_path_rewrites:
+            if stored.path.startswith(rule.prefix):
+                return rule.replacement + stored.path.removeprefix(rule.prefix)
+        raise ValueError(
+            f"File {stored.path} is stored outside the datastore root and no "
+            "'caom.artifact_path_rewrites' rule matches it, so it has no path relative to that root. "
+            "Add a rule whose 'prefix' starts this URI."
         )

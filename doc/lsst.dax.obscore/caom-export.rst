@@ -6,9 +6,9 @@ CAOM export
 
 ``butler obscore export-caom`` exports Butler datasets as `Common Archive Observation Model <https://www.opencadc.org/caom2/>`_ (CAOM) observations, writing one XML document per observation.
 
-The command reads nothing but registry records and configuration.
+The command reads registry records, datastore records and configuration.
 It never opens a data file.
-Every value it writes is either taken from the ObsCore record that ``butler obscore export`` would produce for the same dataset, or from the ``caom`` section of the same configuration file.
+Every value it writes is taken from the ObsCore record that ``butler obscore export`` would produce for the same dataset, from the datastore's record of where the file is stored, or from the ``caom`` section of the same configuration file.
 Building both exports from one set of records is deliberate: it prevents the CAOM description of a dataset from drifting away from the ObsCore description of it.
 
 Running the command
@@ -57,7 +57,7 @@ Only dataset types listed under ``caom.dataset_types`` are exported, and each mu
      intent: science
      observation_type: science
      content_type: application/fits
-     artifact_uri_fmt: "cadc:LSST/{dataset_type}/{id}"
+     artifact_uri_fmt: "lsst:dp1/{datastore_path}"
      dataset_types:
        visit_image:
          observation_id_fmt: "{records[visit].name}"
@@ -72,7 +72,7 @@ Only dataset types listed under ``caom.dataset_types`` are exported, and each mu
          auxiliary_datasets:
            deep_coadd_n_image: auxiliary
 
-The attributes are documented on :py:class:`~lsst.dax.obscore.caom_config.CaomConfig`, :py:class:`~lsst.dax.obscore.caom_config.CaomDatasetTypeConfig` and :py:class:`~lsst.dax.obscore.caom_config.CaomProvenanceConfig`.
+The attributes are documented on :py:class:`~lsst.dax.obscore.caom_config.CaomConfig`, :py:class:`~lsst.dax.obscore.caom_config.CaomDatasetTypeConfig`, :py:class:`~lsst.dax.obscore.caom_config.CaomProvenanceConfig` and :py:class:`~lsst.dax.obscore.caom_config.CaomPathRewrite`.
 
 Values derived from the ObsCore configuration
 ---------------------------------------------
@@ -157,10 +157,62 @@ Every ``_fmt`` attribute is a :py:meth:`str.format` template expanded against on
 - the names of the ``DataId`` attributes, for example ``{tract}`` or ``{detector}``,
 - ``records`` indexed by dimension name, for example ``{records[visit].name}``,
 - ``id``, the dataset UUID, ``run``, the RUN collection, and ``dataset_type``,
-- ``butler_uri``, the resolved Butler URI of the file, which is an empty string when the repository has no datastore,
 - every column of the ObsCore record, for example ``{obs_id}`` or ``{lsst_patch}``.
 
-Auxiliary dataset types have no ObsCore record, so a template used for one may refer only to the data ID, ``id``, ``run``, ``dataset_type`` and ``butler_uri``.
+Auxiliary dataset types have no ObsCore record, so a template used for one may refer only to the data ID, ``id``, ``run`` and ``dataset_type``.
+
+``artifact_uri_fmt`` has two further keywords, described in :ref:`lsst.dax.obscore-caom-artifact-uris`.
+
+.. _lsst.dax.obscore-caom-artifact-uris:
+
+Artifact URIs
+=============
+
+An artifact describes a file, so the exporter asks the datastore which files it holds for each dataset and writes one artifact for each of them.
+It reads the datastore's records in bulk, with one request for the primary datasets and one for each auxiliary dataset type, and never accesses the files.
+
+``artifact_uri_fmt`` is expanded once per file, with two keywords added to the template namespace:
+
+- ``datastore_path``, the path the datastore records for the file, relative to the datastore root,
+- ``butler_uri``, the absolute Butler URI of the file.
+  With a remote butler this is the URL from which the Butler server offers the file.
+
+A receiving archive that keeps the same file hierarchy can therefore prepend its own root to ``datastore_path``, which is what ``lsst:dp1/{datastore_path}`` is for.
+If ``artifact_uri_fmt`` is not set, the absolute Butler URI is used.
+
+``datastore_path`` needs a butler that reads its datastore directly.
+A Butler server makes every path it reports relative, so a remote butler cannot tell whether a file is stored outside the datastore root, and the exporter refuses the keyword rather than risk writing a wrong path.
+
+A dataset with no file in the datastore gets no artifact.
+Each request reports the number of such datasets in a warning.
+A butler with no datastore at all exports every observation and plane without artifacts.
+
+A dataset stored as several files, such as a disassembled composite, gets one artifact per file.
+The template must then use one of the two file keywords, because the export stops if two files of a dataset expand to the same URI.
+
+Files inside zip archives
+-------------------------
+
+The datastore records a file held inside a zip archive as the path of the archive followed by a ``#zip-path=`` fragment naming the member.
+``datastore_path`` keeps that fragment, so each member has a distinct URI such as ``lsst:dp1/zips/0cdf/0cdfc33e.zip#zip-path=visit_image_1.fits``.
+
+Files outside the datastore root
+--------------------------------
+
+A file ingested in place, as raw data usually is, lies outside the datastore root, and the datastore records its absolute URI rather than a relative path.
+Such a file has no ``datastore_path`` until ``artifact_path_rewrites`` says how its location maps into the hierarchy the receiving archive uses:
+
+.. code-block:: yaml
+
+   caom:
+     artifact_uri_fmt: "lsst:dp1/{datastore_path}"
+     artifact_path_rewrites:
+       - prefix: "s3://raw-bucket/LSSTComCam/"
+         replacement: "raw/LSSTComCam/"
+
+The first rule whose ``prefix`` starts the recorded URI replaces that prefix with its ``replacement``.
+The export stops with an error when ``datastore_path`` is needed for a file outside the datastore root that no rule matches, because any other answer would be a guess.
+Rules are never applied to a file inside the datastore root.
 
 Identifiers are normalized for CAOM URIs
 ----------------------------------------
