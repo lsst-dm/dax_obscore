@@ -67,7 +67,7 @@ Only dataset types listed under ``caom.dataset_types`` are exported, and each mu
          observation_id_fmt: "{skymap}-{tract}"
          product_id_fmt: "deep_coadd-{patch}-{band}"
          derived: true
-         algorithm: "lsst.deep_coadd.DRP.DP1.DM-51335"
+         algorithm: "lsst.deep_coadd"
          s_pixel_scale: 0.2
          auxiliary_datasets:
            deep_coadd_n_image: auxiliary
@@ -148,6 +148,12 @@ It cannot reuse the ObsCore ``access_format``, which describes the DataLink resp
 
 ``algorithm`` applies only when ``derived`` is true.
 The ``caom2`` library forces a ``SimpleObservation`` to use the algorithm name ``exposure`` and requires a ``DerivedObservation`` to use anything else, so an ``algorithm`` on a non-derived dataset type is rejected, as is a derived dataset type without one.
+
+``algorithm`` is an attribute of the Observation rather than of a plane, and its purpose is to separate an observation that is a single exposure from one that combines several.
+It does not name the pipeline task that made a data product, and it does not identify a processing run.
+The software is described by ``provenance``, and the RUN collection is reported as ``Provenance.runID``.
+The raw, ``visit_image`` and ``difference_image`` of a visit are therefore planes of one ``SimpleObservation`` with the algorithm ``exposure``, although different pipeline tasks produced them.
+A coadd combines many exposures and is a ``DerivedObservation``, for which the DP1 configuration uses ``lsst.deep_coadd`` and ``lsst.template_coadd``.
 
 Template attributes
 ===================
