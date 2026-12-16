@@ -138,11 +138,11 @@ caom:
       observation_id_fmt: "{skymap}-{tract}"
       product_id_fmt: "deep_coadd-{patch}-{band}"
       derived: true
-      algorithm: "lsst.deep_coadd"
+      algorithm: "lsst.coadd"
       s_pixel_scale: 0.2
     template_coadd:
       observation_id_fmt: "{skymap}-{tract}"
       product_id_fmt: "template_coadd-{patch}-{band}"
       derived: true
-      algorithm: "lsst.template_coadd"
+      algorithm: "lsst.coadd"
       s_pixel_scale: 0.2

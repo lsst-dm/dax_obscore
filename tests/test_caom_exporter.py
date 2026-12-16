@@ -288,6 +288,49 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
         levels = {plane.calibration_level for plane in observations[0].planes.values()}
         self.assertEqual(levels, {caom2.CalibrationLevel.CALIBRATED, caom2.CalibrationLevel.PRODUCT})
 
+    def make_shared_derived_config(self, calexp_algorithm):
+        """Return a config in which both dataset types are derived and
+        share one Observation.
+        """
+        config = self.make_caom_config()
+        calexp = config.caom.dataset_types["_mock_calexp"]
+        calexp.derived = True
+        calexp.algorithm = calexp_algorithm
+        calexp.observation_id_fmt = "shared-observation"
+        config.caom.dataset_types["_mock_deepCoadd"].observation_id_fmt = "shared-observation"
+        return config
+
+    def test_conflicting_algorithms_are_reported(self):
+        """Dataset types sharing an Observation but naming different
+        algorithms are reported once, and the first algorithm is kept.
+        """
+        butler = self.make_populated_butler()
+        config = self.make_shared_derived_config("mock.other")
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING") as logs:
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(len(observations), 1)
+        # The calexp is processed first, so its algorithm is the one kept.
+        self.assertEqual(observations[0].algorithm.name, "mock.other")
+        reports = [line for line in logs.output if "mock.coadd" in line and "mock.other" in line]
+        self.assertEqual(len(reports), 1, logs.output)
+        self.assertIn("_mock_deepCoadd", reports[0])
+
+    def test_matching_algorithms_are_not_reported(self):
+        """Dataset types sharing an Observation and an algorithm merge
+        without comment on the algorithm.
+        """
+        butler = self.make_populated_butler()
+        config = self.make_shared_derived_config("mock.coadd")
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING") as logs:
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0].algorithm.name, "mock.coadd")
+        self.assertEqual([line for line in logs.output if "algorithm" in line], [])
+
     def test_duplicate_product_id_is_an_error(self):
         """Colliding product IDs from different dataset types abort."""
         butler = self.make_populated_butler()

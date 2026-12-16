@@ -122,7 +122,7 @@ caom:
     deep_coadd:
       observation_id_fmt: "{skymap}-{tract}"
       product_id_fmt: "deep_coadd-{patch}-{band}"
-      algorithm: "lsst.deep_coadd"
+      algorithm: "lsst.coadd"
       derived: true
       auxiliary_datasets:
         deep_coadd_n_image: auxiliary
@@ -284,7 +284,7 @@ Because a tract observation ID and a visit observation ID can never collide, coa
 
 Two conflict rules apply, and both are logged.
 
-- Dataset types sharing an observation ID but disagreeing on instrument, intent, type or `derived` produce a warning, and the first record encountered wins.
+- Dataset types sharing an observation ID but disagreeing on `derived`, the algorithm or a templated observation type produce a warning, and the first record encountered wins.
 - Two records producing the same `(observation_id, product_id)` pair from different dataset types are a configuration error and abort the export, since distinct dataset types are expected to carry distinct product IDs.
 
 ### Units

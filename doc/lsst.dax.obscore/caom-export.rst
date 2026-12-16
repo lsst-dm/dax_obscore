@@ -67,7 +67,7 @@ Only dataset types listed under ``caom.dataset_types`` are exported, and each mu
          observation_id_fmt: "{skymap}-{tract}"
          product_id_fmt: "deep_coadd-{patch}-{band}"
          derived: true
-         algorithm: "lsst.deep_coadd"
+         algorithm: "lsst.coadd"
          s_pixel_scale: 0.2
          auxiliary_datasets:
            deep_coadd_n_image: auxiliary
@@ -153,7 +153,8 @@ The ``caom2`` library forces a ``SimpleObservation`` to use the algorithm name `
 It does not name the pipeline task that made a data product, and it does not identify a processing run.
 The software is described by ``provenance``, and the RUN collection is reported as ``Provenance.runID``.
 The raw, ``visit_image`` and ``difference_image`` of a visit are therefore planes of one ``SimpleObservation`` with the algorithm ``exposure``, although different pipeline tasks produced them.
-A coadd combines many exposures and is a ``DerivedObservation``, for which the DP1 configuration uses ``lsst.deep_coadd`` and ``lsst.template_coadd``.
+A coadd combines many exposures and is a ``DerivedObservation``.
+The ``deep_coadd`` and ``template_coadd`` of a tract share an Observation, which can carry only one algorithm, so the DP1 configuration names ``lsst.coadd`` for both.
 
 Template attributes
 ===================
@@ -265,7 +266,8 @@ A tract observation identifier and a visit observation identifier never collide,
 Two rules apply when dataset types share an observation, and both are logged.
 
 - The first dataset type to reach an observation identifier sets the observation-level attributes.
-  A later dataset type that disagrees about the instrument, intent, type or ``derived`` flag produces a warning and is ignored, because there is no basis for choosing between them.
+  A later dataset type that disagrees about the ``derived`` flag, the algorithm or a templated observation type produces a warning and is ignored, because there is no basis for choosing between them.
+  The other observation-level attributes are not compared.
 - Two dataset types producing the same ``(observation_id, product_id)`` pair abort the export.
   Dataset types sharing an observation are expected to carry distinct product identifiers.
 

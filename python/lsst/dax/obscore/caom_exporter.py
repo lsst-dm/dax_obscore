@@ -272,6 +272,11 @@ class CaomExporter:
         # Substitutions already reported, so each is warned about once.
         self._warned_substitutions: set[tuple[str, str]] = set()
 
+        # Algorithm disagreements already reported, as the dataset type and
+        # the two algorithm names. The names are fixed by the configuration,
+        # so one report covers every observation with the same disagreement.
+        self._warned_algorithms: set[tuple[str, str, str | None]] = set()
+
     def iter_observations(self) -> Iterator[Any]:
         """Generate CAOM Observations for the configured dataset types.
 
@@ -620,6 +625,19 @@ class CaomExporter:
                 keywords["dataset_type"],
                 dataset_config.derived,
             )
+        elif is_derived and observation.algorithm.name != dataset_config.algorithm:
+            conflict = (keywords["dataset_type"], observation.algorithm.name, dataset_config.algorithm)
+            if conflict not in self._warned_algorithms:
+                self._warned_algorithms.add(conflict)
+                _LOG.warning(
+                    "Observation %s has algorithm %r but dataset type %s configures %r; keeping the "
+                    "first. Dataset types that share an observation should name the same algorithm. "
+                    "Other observations with this disagreement are not reported.",
+                    observation.observation_id,
+                    observation.algorithm.name,
+                    keywords["dataset_type"],
+                    dataset_config.algorithm,
+                )
 
         if dataset_config.observation_type_fmt:
             observation_type = dataset_config.observation_type_fmt.format(**keywords)
