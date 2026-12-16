@@ -246,6 +246,10 @@ Dataset types whose ``observation_id_fmt`` templates expand to the same value co
 For a visit, ``raw`` contributes a calibration-level-1 plane, ``visit_image`` a level-2 plane and ``difference_image`` a level-3 plane, and CADC receives one ingestable document per visit.
 This is the canonical CAOM shape, and it is the reason the exporter accumulates observations rather than streaming them.
 
+``raw`` is identified by an exposure and ``visit_image`` by a visit, so their observation identifiers are read from different dimension records.
+Rubin defines exactly one visit for each on-sky exposure and names the visit after that exposure, so ``{records[exposure].obs_id}`` and ``{records[visit].name}`` expand to the same value and the planes merge.
+A calibration exposure such as a bias has no visit, and its Observation holds only the ``raw`` planes.
+
 The grouping is entirely a property of the templates.
 For DP1 the shapes are one Observation per visit with one plane per detector for visit-based data, and one Observation per tract with one plane per patch and band for coadds.
 A tract observation identifier and a visit observation identifier never collide, so coadds never merge with visit data.
@@ -278,9 +282,20 @@ This command is a prototype, and the following are recorded rather than solved.
 - **There are no ``Part`` or ``Chunk`` elements.**
   CAOM 2.5 removes them, and the discovery metadata sits at plane level.
   A per-dataset WCS could be reconstructed from the registry region if they prove necessary before then, still without reading a file.
-- **``s_pixel_scale`` is a placeholder.**
-  It belongs beside ``s_xel`` in the ObsCore ``DatasetTypeConfig`` so that one statement of a dataset type's geometry serves both exports, and it moves there once ``daf_butler`` supports it.
+- **``s_pixel_scale`` is configured in the wrong place.**
+  It is an optional ObsCore column that ``daf_butler`` does not yet populate, so the value is given in the ``caom`` section for now.
+  It belongs beside ``s_xel`` in the ObsCore ``DatasetTypeConfig``, where it would fill the ObsCore column and serve both exports, and it moves there once ``daf_butler`` supports it.
   It is read through a single accessor, :py:meth:`~lsst.dax.obscore.caom_config.CaomConfig.pixel_scale_for`, so that the migration touches one function.
 - **ObsCore ``s_resolution`` is never populated.**
   It is the PSF full width at half maximum, which is measured per dataset and is not available from registry records, so ``Position.resolution`` is left unset.
   It is deliberately not filled with the pixel scale, which is a different quantity.
+- **Plane-to-plane provenance is not exported.**
+  CAOM ``Provenance.inputs`` records the planes that a plane was derived from, for example the calibrations applied to an image, and an archive can use those links to offer the calibrations alongside the data.
+  Filling it needs the calibration products to be exported as CAOM observations as well, and a source for the input relationships, which the registry records used here do not hold.
+- **IVOA dataset identifiers are not exported.**
+  Rubin constructs an IVOA identifier for each released dataset, as described in `DMTN-302 <https://dmtn-302.lsst.io>`_, and ObsCore carries it as ``obs_publisher_did``.
+  CADC cannot use those identifiers yet.
+  CAOM 2.5 changes its identifiers to URIs, which is the point at which to revisit this.
+- **Only CAOM XML is written.**
+  An archive that loads the Observation, Plane and Artifact metadata as delimited tables, as IRSA does, cannot use the XML documents directly.
+  Supporting it needs a second writer for the observations the exporter already builds.

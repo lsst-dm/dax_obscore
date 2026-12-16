@@ -123,7 +123,7 @@ caom:
     deep_coadd:
       observation_id_fmt: "{skymap}-{tract}"
       product_id_fmt: "deep_coadd-{patch}-{band}"
-      algorithm: "lsst.deep_coadd.DRP.DP1.DM-51335"
+      algorithm: "lsst.deep_coadd"
       derived: true
       auxiliary_datasets:
         deep_coadd_n_image: auxiliary
@@ -155,7 +155,7 @@ Every value that the ObsCore configuration already carries is derived rather tha
 | `Energy.bounds` | `spectral_ranges`, via record `em_min`/`em_max` |
 | `Energy.bandpassName` | record `em_filter_name` |
 | `Time.bounds`, `Time.exposure` | record `t_min`/`t_max`/`t_exptime` |
-| `Artifact.uri` | the Butler URI, optionally rewritten by `caom.artifact_uri_fmt` |
+| `Artifact.uri` | the path the datastore records for the file, expanded through `caom.artifact_uri_fmt` |
 
 This is where `BANDPASS_TOTAL_THROUGHPUT`, `PIXEL_SCALE`, `COADD_DIMENSION`, `TELESCOPE`, `INSTRUMENT`, `OBSTYPE`, `CAOM_COLLECTION` and the remaining upstream module constants dissolve into configuration that already exists.
 
@@ -192,8 +192,8 @@ Two are fixed here; the third is recorded as a gap that registry records cannot 
 
 **Pixel scale.**
 CAOM `Position.sampleSize` is the pixel scale.
-ObsCore has no standard column for it, and it must not be conflated with `s_resolution`, which is the PSF FWHM.
-Its proper home is a new per-dataset-type key `s_pixel_scale`, in arcsec, on `DatasetTypeConfig` in `lsst.daf.butler.registry.obscore`, sitting beside the existing `s_xel` so that one statement of the dataset type's geometry serves both exports.
+ObsCore defines an optional `s_pixel_scale` column for it, in arcsec, which the ObsCore layer does not populate, and it must not be conflated with `s_resolution`, which is the PSF FWHM.
+Its proper home is a new per-dataset-type key `s_pixel_scale` on `DatasetTypeConfig` in `lsst.daf.butler.registry.obscore`, sitting beside the existing `s_xel`, which fills that column so that one statement of the dataset type's geometry serves both exports.
 That needs a companion `daf_butler` ticket and is phase 5.
 
 To keep the proof of concept self-contained, phase 2 accepts the same key inside the `caom` block instead:
@@ -214,16 +214,25 @@ It is the PSF FWHM, which is measured per dataset and is not available from regi
 It stays `NULL`, and CAOM leaves `Position.resolution` unset.
 This is recorded here as a known ObsCore gap rather than papered over with a pixel scale on the CAOM side, which would be the wrong quantity.
 
-**The Butler file URI.**
-`Artifact.uri` needs a URI in the namespace CADC ingest expects, which is a rewriting of the file location rather than the file location itself.
+**The file location.**
+`Artifact.uri` needs a URI in the namespace CADC ingest expects, which is the path of the file relative to the datastore root with CADC's own root in front of it.
 ObsCore `access_url` cannot serve, because it is a DataLink URL whenever `use_butler_uri` is false, as it is in every configuration in `configs/`.
 Note in passing that `use_butler_uri` is dead configuration: it appears in nine YAML files and in `python/lsst/dax/obscore/tests.py`, and no code reads it, so pydantic silently discards it.
 Removing it is out of scope here but worth a follow-up.
 
-`caom.artifact_uri_fmt` is therefore the primary mechanism, expanded over the same namespace as every other template.
-It needs no datastore, which matters because the test butler is built with `without_datastore=True`.
-Resolving the real Butler URI is an optional extra: a bulk `_resolve_uris` helper on `ObscoreExporter`, using `Butler.get_many_uris` on the refs of each query rather than a call per dataset, exposing `{butler_uri}` to the template when a datastore is present and warning when it is not.
-The helper lives on the ObsCore side so both exports can use it, and it is the same access path the eventual `file_size` work described under "Known gaps" needs.
+The datastore is the only authority on where a file is, so the exporter asks it rather than constructing a path.
+The Butler file transfer source returns the datastore's record for every file of a set of datasets in one bulk request, without touching the files.
+`caom.artifact_uri_fmt` is expanded once per stored file, with `{datastore_path}` holding the recorded path relative to the datastore root and `{butler_uri}` the absolute Butler URI.
+A dataset with no stored file gets no artifact, which is also what a butler built with `without_datastore=True` produces.
+
+`{datastore_path}` is only offered when the butler reads its datastore directly.
+A Butler server makes every path it sends to a remote butler relative, which hides whether a file is stored outside the datastore root, so the exporter refuses the keyword there rather than write a path that may be wrong.
+
+Two kinds of record are not a plain relative path.
+A member of a zip archive is recorded as the archive path with a `#zip-path=` fragment, which `{datastore_path}` keeps so that each member has a distinct URI.
+A file ingested in place, as raws usually are, is recorded by its absolute URI, and `caom.artifact_path_rewrites` supplies the prefix substitutions that turn it into a relative path; the export stops if `{datastore_path}` is needed and no rule matches.
+
+The same records carry `file_size`, so this is also the access path for the `contentLength` work described under "Known gaps".
 
 `content_type` is a fourth candidate.
 It is not a standard ObsCore column, and `access_format` describes the DataLink response rather than the file, so it stays in the `caom` block for now.
@@ -257,9 +266,9 @@ dax_obscore then reads it from the record, and the placeholder key in the `caom`
    - Build a single format namespace containing the dataId mapping, `records`, `id`, `run`, `dataset_type`, and every finished ObsCore column, so that `{tract}`, `{records[visit].name}`, `{obs_id}` and `{lsst_patch}` are all usable in any template.
    - Expand `observation_id_fmt` and `product_id_fmt`.
    - Get or create the `Observation` in an in-memory mapping keyed by observation ID, then get or create the `Plane` within it.
-   - Build the `Artifact` from the ref and append it to the plane.
+   - Build an `Artifact` for each file the datastore holds for the ref and add it to the plane.
    - Fill `Plane.position`, `Plane.energy` and `Plane.time` from `region` and the record columns when the plane is first created.
-3. For each auxiliary dataset type, run one additional query using the same collections and `where` constraint, index the results by dataId, and attach the resulting artifacts to the plane whose primary record shares that dataId. This is one query per auxiliary dataset type, not a lookup per plane.
+3. For each auxiliary dataset type, run one additional query over the same collections, index the results by dataId, and attach the resulting artifacts to the plane whose primary record shares that dataId. This is one query per auxiliary dataset type, not a lookup per plane.
 4. Write one `<observation_id>.xml` per `Observation` into the destination directory using `caom2.ObservationWriter`.
 
 ### Observation merging semantics
@@ -344,4 +353,6 @@ These are recorded rather than solved, and are the intended subject of the discu
 - **No `Part` or `Chunk` elements.** CAOM 2.5 removes them. A per-dataset WCS could be reconstructed from the Butler region if they turn out to be needed before then, still without reading a file.
 - **The grouping is a proposal.** Whether tract-level observations with patch and band planes, and visit-level observations with detector planes, are the shapes CADC wants is the main question to settle.
 - **ObsCore `s_resolution` is unpopulated.** See "ObsCore-side fixes". Filling it requires PSF FWHM per dataset, which the registry does not hold.
-- **`Artifact.uri` rewriting.** The upstream script stripped a `/raven/files/` prefix from the Butler URI path. `caom.artifact_uri_fmt` generalizes that, but the correct target URI form for CADC ingest needs confirming.
+- **`Artifact.uri` for zip members and raws.**
+  CADC wants the path relative to the datastore root, which `{datastore_path}` supplies.
+  Whether a `#zip-path=` fragment is acceptable in an artifact URI, and where files ingested in place sit in CADC's hierarchy, still need confirming.
