@@ -102,36 +102,52 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
         )
         return config
 
-    def store_component_files(self, butler, ref):
-        """Record an image and a mask file for one dataset.
+    def import_file_records(self, butler, ref, files):
+        """Register file records for one dataset directly with the
+        datastore, without any file having to exist.
 
-        The records are registered with the datastore directly, because it
-        only writes a dataset as several files for a composite storage
-        class.
+        ``files`` holds a ``(path, component, file_size)`` tuple for each
+        record.
         """
         datastore = butler._datastore
         (table_name,) = datastore.get_opaque_table_definitions()
         infos = [
             StoredFileInfo(
                 formatter="lsst.daf.butler.formatters.yaml.YamlFormatter",
-                path=f"components/{ref.id}_{component}.yaml",
+                path=path,
                 storageClass=ref.datasetType.storageClass,
                 component=component,
                 checksum=None,
-                file_size=5,
+                file_size=file_size,
             )
-            for component in ("image", "mask")
+            for path, component, file_size in files
         ]
         datastore.import_records({datastore.name: DatastoreRecordData(records={ref.id: {table_name: infos}})})
 
-    def artifact_uris(self, observations):
-        """Return the URI of every artifact in the observations."""
+    def store_component_files(self, butler, ref):
+        """Record an image and a mask file for one dataset.
+
+        The datastore only writes a dataset as several files for a
+        composite storage class, so the records are registered directly.
+        """
+        self.import_file_records(
+            butler,
+            ref,
+            [(f"components/{ref.id}_{component}.yaml", component, 5) for component in ("image", "mask")],
+        )
+
+    def artifacts(self, observations):
+        """Return every artifact in the observations."""
         return [
-            artifact.uri
+            artifact
             for observation in observations
             for plane in observation.planes.values()
             for artifact in plane.artifacts.values()
         ]
+
+    def artifact_uris(self, observations):
+        """Return the URI of every artifact in the observations."""
+        return [artifact.uri for artifact in self.artifacts(observations)]
 
     def make_single_type_config(self, dataset_type):
         """Return a CAOM config restricted to one dataset type."""
@@ -511,6 +527,56 @@ class CaomExporterTestCase(unittest.TestCase, DaxObsCoreTestMixin):
         self.assertEqual(len(observations), 1)
         for plane in observations[0].planes.values():
             self.assertEqual(len(plane.artifacts), 2)
+
+    def test_content_length_is_recorded_size(self):
+        """Artifact.contentLength is the size the datastore records."""
+        butler = self.make_populated_butler(without_datastore=False)
+        ref = self.get_refs(butler, "_mock_calexp")[0]
+        # No file exists at this path, so the size can only have come from
+        # the record.
+        self.import_file_records(butler, ref, [(f"sized/{ref.id}.yaml", None, 12345)])
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual([artifact.content_length for artifact in self.artifacts(observations)], [12345])
+
+    def test_content_length_read_from_file_when_not_recorded(self):
+        """A size missing from the datastore record is read from the file."""
+        butler = self.make_populated_butler(without_datastore=False)
+        ref = self.get_refs(butler, "_mock_calexp")[0]
+        self.store_datasets(butler, [ref], self.external, record_size=False)
+        (stored,) = butler._datastore.getStoredItemsInfo(ref)
+        self.assertLess(stored.file_size, 0)
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        self.assertEqual(
+            [artifact.content_length for artifact in self.artifacts(observations)],
+            [butler.getURI(ref).size()],
+        )
+
+    def test_content_length_unset_for_unsized_zip_member(self):
+        """A zip member with no recorded size has no contentLength, because
+        only the size of the whole archive can be read.
+        """
+        butler = self.make_populated_butler(without_datastore=False)
+        ref = self.get_refs(butler, "_mock_calexp")[0]
+        self.import_file_records(butler, ref, [("zips/ab/archive.zip#zip-path=member.yaml", None, -1)])
+        config = self.make_single_type_config("_mock_calexp")
+        config.caom.dataset_types["_mock_calexp"].auxiliary_datasets = {}
+
+        with self.assertLogs("lsst.dax.obscore.caom_exporter", level="WARNING"):
+            observations = list(CaomExporter(butler, config).iter_observations())
+
+        (artifact,) = self.artifacts(observations)
+        self.assertEqual(artifact.uri, "cadc:TEST/zips/ab/archive.zip#zip-path=member.yaml")
+        self.assertIsNone(artifact.content_length)
 
     def test_to_directory_writes_valid_xml(self):
         """Documents are written per Observation and validate against XSD."""

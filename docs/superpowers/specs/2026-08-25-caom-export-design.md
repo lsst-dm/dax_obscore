@@ -35,7 +35,6 @@ The following are deliberately out of scope.
 
 - `Part` and `Chunk` elements. CAOM 2.5 removes them, and the discovery metadata CADC needs sits at `Plane` level.
 - Uploading to a `caom2repo` service. The command writes files.
-- `Artifact.contentLength`. See "Known gaps" below.
 
 ## Design decisions
 
@@ -49,7 +48,7 @@ The following are deliberately out of scope.
 | Config location | A single `caom` property on `ExporterConfig`, in the existing ObsCore config file |
 | `caom2` dependency | Optional extra, imported lazily |
 | Auxiliary artifacts | In scope, listed per dataset type in configuration |
-| `Artifact.contentLength` | Unset in the prototype |
+| `Artifact.contentLength` | The size in the datastore record, read from the file when the record has none |
 | ObsCore gaps | Fixed on the ObsCore side and read from the record, never worked around in the CAOM layer |
 | Delivery | Phased; see "Phasing" |
 | Unit conversion | Always `astropy.units`; no hand-written conversion constants |
@@ -232,7 +231,9 @@ Two kinds of record are not a plain relative path.
 A member of a zip archive is recorded as the archive path with a `#zip-path=` fragment, which `{datastore_path}` keeps so that each member has a distinct URI.
 A file ingested in place, as raws usually are, is recorded by its absolute URI, and `caom.artifact_path_rewrites` supplies the prefix substitutions that turn it into a relative path; the export stops if `{datastore_path}` is needed and no rule matches.
 
-The same records carry `file_size`, so this is also the access path for the `contentLength` work described under "Known gaps".
+The same records carry `file_size`, which supplies `Artifact.contentLength`.
+The datastore does not always record a size, and the exporter then asks the file store for it, with one request per file.
+A member of a zip archive with no recorded size is the exception, because the file store can report only the size of the whole archive, so its `contentLength` is left unset.
 
 `content_type` is a fourth candidate.
 It is not a standard ObsCore column, and `access_format` describes the DataLink response rather than the file, so it stays in the `caom` block for now.
@@ -253,7 +254,7 @@ Enough to hand CADC real XML for DP1 `deep_coadd` and `visit_image`.
 Auxiliary dataset types, the `caom` block in `configs/dp1.yaml` as the worked example, and the documentation page.
 
 **Phase 4 — CADC review.**
-Settle the grouping, the `Artifact.uri` form, the DOI question and `contentLength` against real output before locking anything in.
+Settle the grouping, the `Artifact.uri` form and the DOI question against real output before locking anything in.
 
 **Phase 5 — migrate to ObsCore proper.**
 `daf_butler` ticket adding `s_pixel_scale` to `DatasetTypeConfig` and surfacing it on the record.
@@ -349,7 +350,6 @@ A page under `doc/lsst.dax.obscore/` documents the `caom` configuration block, t
 These are recorded rather than solved, and are the intended subject of the discussion this prototype exists to start.
 
 - **The dataset DOI has no home in CAOM.** CAOM 2.4 has no DOI field. `Plane.creatorID` is an IVOA dataset identifier and is not a DOI. `origin.citation` is therefore not exported.
-- **`Artifact.contentLength` is unset.** The Butler file datastore records carry `file_size`, which is the fastest source and requires no network access, but that value is sometimes `-1`. The intended resolution is to read the datastore records and fall back to `ResourcePath.size()` for the `-1` cases behind an opt-in flag, since the fallback issues one HTTP `HEAD` per file and needs credentials for the target store.
 - **No `Part` or `Chunk` elements.** CAOM 2.5 removes them. A per-dataset WCS could be reconstructed from the Butler region if they turn out to be needed before then, still without reading a file.
 - **The grouping is a proposal.** Whether tract-level observations with patch and band planes, and visit-level observations with detector planes, are the shapes CADC wants is the main question to settle.
 - **ObsCore `s_resolution` is unpopulated.** See "ObsCore-side fixes". Filling it requires PSF FWHM per dataset, which the registry does not hold.

@@ -35,6 +35,7 @@ import astropy.units as u
 from astropy.coordinates import EarthLocation
 
 from lsst.daf.butler import Butler, DatasetId, DatasetRef, Datastore
+from lsst.daf.butler.datastore import FileTransferRecord
 from lsst.resources import ResourcePath
 from lsst.sphgeom import Region
 from lsst.utils.logging import getLogger
@@ -65,13 +66,57 @@ class _StoredFile:
     ``#zip-path=`` fragment naming the member.
     """
 
-    uri: str
+    uri: ResourcePath
     """Absolute Butler URI of the file."""
+
+    recorded_size: int | None
+    """Size of the file in bytes as the datastore records it, or `None` if
+    the datastore did not record one."""
+
+    @classmethod
+    def from_transfer_record(cls, record: FileTransferRecord) -> _StoredFile:
+        """Build from the datastore's description of a file.
+
+        Parameters
+        ----------
+        record : `lsst.daf.butler.datastore.FileTransferRecord`
+            Description of the file returned by the datastore.
+
+        Returns
+        -------
+        stored : `_StoredFile`
+            The location and size of the file.
+        """
+        # The datastore represents a size it did not record as a negative
+        # number.
+        size = record.file_info.file_size
+        return cls(
+            path=record.file_info.path,
+            uri=record.location.uri,
+            recorded_size=size if size is not None and size >= 0 else None,
+        )
 
     @property
     def is_external(self) -> bool:
         """Whether the file is stored outside the datastore root (`bool`)."""
         return ResourcePath(self.path, forceAbsolute=False, forceDirectory=False).isabs()
+
+    def size(self) -> int | None:
+        """Return the size of the file.
+
+        Returns
+        -------
+        size : `int` or `None`
+            Size in bytes. The recorded size is used if there is one, and
+            otherwise the file store is asked. `None` if the size is not
+            recorded for a file held inside an archive, because the URI
+            then gives only the size of the whole archive.
+        """
+        if self.recorded_size is not None:
+            return self.recorded_size
+        if "#" in self.path:
+            return None
+        return self.uri.size()
 
 
 def _template_fields(template: str) -> set[str]:
@@ -294,8 +339,8 @@ class CaomExporter:
 
         Notes
         -----
-        The locations come from the datastore records in one bulk request.
-        The files themselves are never accessed.
+        The locations and sizes come from the datastore records in one bulk
+        request, which does not access the files.
         """
         dataset_ids = {ref.id for ref in refs}
         if not dataset_ids:
@@ -310,9 +355,7 @@ class CaomExporter:
             return {}
 
         stored_files = {
-            dataset_id: [
-                _StoredFile(path=record.file_info.path, uri=str(record.location.uri)) for record in records
-            ]
+            dataset_id: [_StoredFile.from_transfer_record(record) for record in records]
             for dataset_id, records in transfer_map.items()
             if records
         }
@@ -839,9 +882,9 @@ class CaomExporter:
         uris: set[str] = set()
         for stored in self._stored_files.get(ref.id, []):
             if uri_fmt is None:
-                uri = stored.uri
+                uri = str(stored.uri)
             else:
-                file_keywords = dict(keywords, butler_uri=stored.uri)
+                file_keywords = dict(keywords, butler_uri=str(stored.uri))
                 if self._uri_uses_datastore_path:
                     file_keywords["datastore_path"] = self._datastore_path(stored)
                 uri = uri_fmt.format(**file_keywords)
@@ -858,6 +901,7 @@ class CaomExporter:
                     product_type=caom2.ProductType(product_type_name),
                     release_type=caom2.ReleaseType.DATA,
                     content_type=dataset_config.content_type or self.caom_config.content_type,
+                    content_length=stored.size(),
                 )
             )
         return artifacts

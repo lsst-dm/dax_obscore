@@ -61,7 +61,12 @@ class DaxObsCoreTestMixin:
         return butler
 
     def store_datasets(
-        self, butler: Butler, refs: Iterable[DatasetRef], source_dir: str, transfer: str = "copy"
+        self,
+        butler: Butler,
+        refs: Iterable[DatasetRef],
+        source_dir: str,
+        transfer: str = "copy",
+        record_size: bool = True,
     ) -> None:
         """Ingest a small file into the datastore for each dataset.
 
@@ -80,6 +85,8 @@ class DaxObsCoreTestMixin:
             datastore, which then records a path relative to its root.
             ``direct`` leaves the file in ``source_dir``, and the datastore
             records its absolute URI.
+        record_size : `bool`, optional
+            If `False` the datastore does not record the size of the files.
         """
         datasets = []
         for ref in refs:
@@ -89,7 +96,7 @@ class DaxObsCoreTestMixin:
             datasets.append(
                 FileDataset(path=path, refs=[ref], formatter="lsst.daf.butler.formatters.yaml.YamlFormatter")
             )
-        butler.ingest(*datasets, transfer=transfer)
+        butler.ingest(*datasets, transfer=transfer, record_validation_info=record_size)
 
     def make_export_config(self) -> ExporterConfig:
         """Prepare configuration for exporter."""

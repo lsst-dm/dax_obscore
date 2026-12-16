@@ -7,7 +7,7 @@ CAOM export
 ``butler obscore export-caom`` exports Butler datasets as `Common Archive Observation Model <https://www.opencadc.org/caom2/>`_ (CAOM) observations, writing one XML document per observation.
 
 The command reads registry records, datastore records and configuration.
-It never opens a data file.
+It never opens a data file, and asks the file store for the size of a file only when the datastore has not recorded it.
 Every value it writes is taken from the ObsCore record that ``butler obscore export`` would produce for the same dataset, from the datastore's record of where the file is stored, or from the ``caom`` section of the same configuration file.
 Building both exports from one set of records is deliberate: it prevents the CAOM description of a dataset from drifting away from the ObsCore description of it.
 
@@ -175,7 +175,7 @@ Artifact URIs
 =============
 
 An artifact describes a file, so the exporter asks the datastore which files it holds for each dataset and writes one artifact for each of them.
-It reads the datastore's records in bulk, with one request for the primary datasets and one for each auxiliary dataset type, and never accesses the files.
+It reads the datastore's records in bulk, with one request for the primary datasets and one for each auxiliary dataset type, and does not access the files to do so.
 
 ``artifact_uri_fmt`` is expanded once per file, with two keywords added to the template namespace:
 
@@ -195,6 +195,14 @@ A butler with no datastore at all exports every observation and plane without ar
 
 A dataset stored as several files, such as a disassembled composite, gets one artifact per file.
 The template must then use one of the two file keywords, because the export stops if two files of a dataset expand to the same URI.
+
+File sizes
+----------
+
+``Artifact.contentLength`` is the size the datastore records for the file.
+The datastore does not always record a size, and for a file without one the exporter asks the file store instead, at the cost of one request for each such file.
+The export stops if that request fails.
+A file held inside a zip archive with no recorded size is left without a ``contentLength``, because the file store can report only the size of the whole archive.
 
 Files inside zip archives
 -------------------------
@@ -276,9 +284,6 @@ This command is a prototype, and the following are recorded rather than solved.
 - **The dataset DOI has no home in CAOM.**
   CAOM 2.4 has no DOI attribute.
   ``Plane.creatorID`` is an IVOA dataset identifier and is not a DOI, so ``origin.citation`` is not exported.
-- **``Artifact.contentLength`` is not set.**
-  The Butler file datastore records carry a ``file_size``, which needs no network access, but that value is sometimes ``-1``.
-  The intended resolution is to read the datastore records and fall back to ``ResourcePath.size()`` for those cases behind an opt-in flag, since the fallback issues one HTTP ``HEAD`` per file.
 - **There are no ``Part`` or ``Chunk`` elements.**
   CAOM 2.5 removes them, and the discovery metadata sits at plane level.
   A per-dataset WCS could be reconstructed from the registry region if they prove necessary before then, still without reading a file.
