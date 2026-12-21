@@ -1,0 +1,1 @@
+- Updated the dataset type from "preliminary_visit_image" to "visit_image" in the prompt configuration.

@@ -7,9 +7,9 @@ use_butler_uri: false
 fallback_instrument: LSSTCam
 obs_publisher_did_fmt: "ivo://org.rubinobs/usdac/lsst-prompt?repo=prompt&id={id}"
 dataset_types:
-  preliminary_visit_image:
+  visit_image:
     dataproduct_type: image
-    dataproduct_subtype: lsst.preliminary_visit_image
+    dataproduct_subtype: lsst.visit_image
     calib_level: 2
     obs_id_fmt: "{records[visit].name}"
     o_ucd: phot.flux.density
